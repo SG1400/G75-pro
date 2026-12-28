@@ -1,0 +1,151 @@
+name: Build G75 Pro OpenRGB plugin (Qt 6 + HID hotplug)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'CMakeLists.txt'
+      - 'openrgb/**'
+      - 'plugin/**'
+      - '.github/workflows/build-g75-qt6-hotplug.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows x64 / Qt 6.8.3 / MSVC 2022
+    runs-on: windows-2022
+
+    steps:
+      - name: Check out this G75 plugin repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3 for MSVC 2022 x64
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtbase'
+          cache: true
+
+      - name: Get OpenRGB 1.1 source and matching HID hotplug library
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch release_1.1 --recursive https://github.com/CalcProgrammer1/OpenRGB.git openrgb_src
+
+          $required = @(
+            'openrgb_src/OpenRGBPluginInterface.h',
+            'openrgb_src/dependencies/hidapi-hotplug-win/include/hidapi.h',
+            'openrgb_src/dependencies/hidapi-hotplug-win/x64/hidapi-hotplug.lib',
+            'openrgb_src/dependencies/hidapi-hotplug-win/x64/hidapi-hotplug.dll'
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              throw "Required OpenRGB 1.1 file is missing: $file"
+            }
+          }
+
+      - name: Apply the HID hotplug fix automatically
+        shell: pwsh
+        run: |
+          $path = 'CMakeLists.txt'
+          if (-not (Test-Path $path)) { throw 'Root CMakeLists.txt was not found. Make sure this is the G75 plugin repository.' }
+          $cmake = Get-Content $path -Raw
+
+          $oldHeader = '${CMAKE_CURRENT_SOURCE_DIR}/openrgb_src/dependencies/hidapi/hidapi'
+          $newHeader = '${CMAKE_CURRENT_SOURCE_DIR}/openrgb_src/dependencies/hidapi-hotplug-win/include'
+          if ($cmake.Contains($oldHeader)) {
+            $cmake = $cmake.Replace($oldHeader, $newHeader)
+          } elseif (-not $cmake.Contains($newHeader)) {
+            throw 'Could not find the expected HIDAPI header include path in CMakeLists.txt. The repository CMake file may have changed.'
+          }
+
+          $oldWinHeader = '${CMAKE_CURRENT_SOURCE_DIR}/openrgb_src/dependencies/hidapi-win/include'
+          $cmake = [regex]::Replace($cmake, '(?m)^[ \t]*' + [regex]::Escape($oldWinHeader) + '[ \t]*\r?\n', '')
+
+          $oldLib = '${CMAKE_CURRENT_SOURCE_DIR}/openrgb_src/dependencies/hidapi-win/x64/hidapi.lib'
+          $newLib = '${CMAKE_CURRENT_SOURCE_DIR}/openrgb_src/dependencies/hidapi-hotplug-win/x64/hidapi-hotplug.lib'
+          if ($cmake.Contains($oldLib)) {
+            $cmake = $cmake.Replace($oldLib, $newLib)
+          } elseif (-not $cmake.Contains($newLib)) {
+            throw 'Could not find the expected old HIDAPI library link in CMakeLists.txt. No automatic change was made.'
+          }
+
+          if (-not $cmake.Contains('HID_HOTPLUG_ENABLED=1')) {
+            $projectLine = 'project(OpenRGBMchoseG75Plugin VERSION 1.0.5 LANGUAGES CXX)'
+            if (-not $cmake.Contains($projectLine)) { throw 'Could not find the project() line to add the hotplug compile definition.' }
+            $hotplugDefine = @'
+          project(OpenRGBMchoseG75Plugin VERSION 1.0.5 LANGUAGES CXX)
+
+          if(WIN32)
+              add_compile_definitions(HID_HOTPLUG_ENABLED=1)
+          endif()
+          '@
+            $cmake = $cmake.Replace($projectLine, $hotplugDefine.TrimEnd())
+          }
+
+          Set-Content -Path $path -Value $cmake -Encoding utf8
+          Write-Host 'Updated CMakeLists.txt to use OpenRGB 1.1 HID hotplug headers and library.'
+
+      - name: Configure Windows x64 build
+        shell: pwsh
+        run: |
+          if (-not $env:QT_ROOT_DIR) { throw 'Qt installer did not set QT_ROOT_DIR.' }
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+
+      - name: Build wireless and wired plugins
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel --target OpenRGBMchoseG75WirelessPlugin OpenRGBMchoseG75WiredPlugin
+
+      - name: Verify wireless plugin imports the correct HID library
+        shell: pwsh
+        run: |
+          $plugin = 'build/Release/OpenRGBMchoseG75WirelessPlugin.dll'
+          if (-not (Test-Path $plugin)) { throw "Build did not produce $plugin" }
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($plugin))
+          if (-not $text.Contains('hidapi-hotplug.dll')) { throw 'The DLL does not import hidapi-hotplug.dll. It is not the corrected build.' }
+          if ($text.Contains('hidapi.dll')) { throw 'The DLL still imports the old hidapi.dll dependency.' }
+          Write-Host 'Verified: wireless plugin imports hidapi-hotplug.dll.'
+
+      - name: Package the plugins and matching HID runtime
+        shell: pwsh
+        run: |
+          $stage = 'dist/G75Pro-OpenRGB-Qt6-HIDHotplug'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $files = @(
+            'build/Release/OpenRGBMchoseG75WirelessPlugin.dll',
+            'build/Release/OpenRGBMchoseG75WiredPlugin.dll',
+            'openrgb_src/dependencies/hidapi-hotplug-win/x64/hidapi-hotplug.dll'
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) { throw "Expected build output is missing: $file" }
+            Copy-Item $file -Destination $stage
+          }
+
+          @'
+          MCHOSE G75 / G75 Pro OpenRGB plugin package
+          Target: OpenRGB 1.1, Qt 6.8.3, MSVC 2022, Windows x64.
+
+          For the 2.4 GHz receiver, install OpenRGBMchoseG75WirelessPlugin.dll
+          into %APPDATA%\OpenRGB\plugins.
+
+          Keep hidapi-hotplug.dll beside OpenRGB.exe. Do not rename it.
+          OpenRGB 1.1 normally already includes this runtime; this package
+          includes the matching copy in case it is missing.
+
+          Close OpenRGB before replacing any plugin DLL.
+          '@ | Set-Content -Path "$stage/INSTALL.txt" -Encoding utf8
+
+          Compress-Archive -Path "$stage/*" -DestinationPath 'dist/G75Pro-OpenRGB-Qt6-HIDHotplug.zip' -Force
+
+      - name: Upload the finished Windows plugin package
+        uses: actions/upload-artifact@v4
+        with:
+          name: G75Pro-OpenRGB-Qt6-HIDHotplug
+          path: dist/G75Pro-OpenRGB-Qt6-HIDHotplug.zip
+          if-no-files-found: error
+          retention-days: 30
