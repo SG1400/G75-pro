@@ -1,0 +1,35 @@
+name: Build G75 Wireless Plugin
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Get plugin and OpenRGB 1.1 source
+        shell: bash
+        run: |
+          git clone --depth 1 --branch v1.0.5 https://github.com/Qyzom/MchooseG75-OpenRGB.git src
+          git clone --depth 1 --branch release_1.1 https://github.com/CalcProgrammer1/OpenRGB.git src/openrgb_src
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+
+      - name: Build
+        env:
+          CL: /utf-8 /DNOMINMAX
+        run: |
+          cmake -S src -B build -A x64
+          cmake --build build --config Release --target OpenRGBMchoseG75WirelessPlugin
+
+      - name: Save the DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: G75-Wireless-Plugin-Qt6
+          path: build/Release/OpenRGBMchoseG75WirelessPlugin.dll
+          if-no-files-found: error
